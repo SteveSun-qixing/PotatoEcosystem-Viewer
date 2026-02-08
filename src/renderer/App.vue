@@ -414,9 +414,9 @@ body {
   background: var(--bg-color);
 }
 
-/* 宽窗口模式：卡片有阴影和圆角 */
+/* 宽窗口模式：卡片有阴影和圆角，竖屏比例 */
 .viewer--with-background .viewer-content {
-  max-width: 1200px;
+  max-width: 680px;
   max-height: calc(100vh - 64px);
   border-radius: 8px;
   box-shadow: var(--card-shadow);
