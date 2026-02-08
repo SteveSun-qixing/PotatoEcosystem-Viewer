@@ -2,22 +2,24 @@
 /**
  * Chips Viewer 根组件
  *
- * 简洁的卡片查看器，采用响应式设计：
- * - 窄窗口（< 800px）：无背景，卡片充满整个窗口
- * - 宽窗口（>= 800px）：灰色背景桌面，卡片居中显示
- * - 中间内容区：卡片渲染 / 空状态 / 加载中 / 错误
+ * 桌面卡片查看器：
+ * - 灰色桌面背景 + 居中卡片容器（参考 CardtoHTML 插件视觉设计）
+ * - 响应式设计：窄窗口全屏卡片 / 宽窗口显示桌面背景
+ * - 卡片容器采用竖屏比例，适配手机端内容布局
+ * - 无菜单栏、无底部状态栏，沉浸式查看体验
+ * - 集成薯片组件库（ChipsProvider、Loading、Empty、Button）
  */
 import { onMounted, onUnmounted, watch, ref, nextTick, computed } from 'vue';
 import { useViewerStore } from './store';
 import { getCardService } from './services';
+import { ChipsProvider, Loading, Empty, Button } from '@chips/components';
 
 const store = useViewerStore();
 const cardService = getCardService();
 const contentRef = ref<HTMLElement | null>(null);
-const windowWidth = ref(window.innerWidth);
 
-// 响应式断点：宽度小于800px时不显示背景
-const showBackground = computed(() => windowWidth.value >= 800);
+/** 拖拽悬停状态 */
+const isDragOver = ref(false);
 
 // ========== 主题管理 ==========
 
@@ -31,6 +33,16 @@ function applyTheme(mode: string): void {
 }
 
 watch(() => store.theme, applyTheme, { immediate: true });
+
+// ========== 缩放样式 ==========
+
+const cardContainerStyle = computed(() => {
+  if (store.zoom === 100) return {};
+  return {
+    transform: `scale(${store.zoom / 100})`,
+    transformOrigin: 'top center',
+  };
+});
 
 // ========== 文件操作 ==========
 
@@ -112,6 +124,9 @@ async function openCardFile(filePath: string): Promise<void> {
     if (mountResult.warnings?.length) {
       console.warn('[Viewer] Warnings:', mountResult.warnings);
     }
+
+    // 卡片渲染完成后，重新设置 iframe 滚轮转发
+    setupIframeWheelObserver();
   } catch (err) {
     console.error('[Viewer] Error:', err);
     store.setError((err as Error).message);
@@ -130,11 +145,19 @@ function handleCloseCard(): void {
 function handleDragOver(e: DragEvent): void {
   e.preventDefault();
   e.stopPropagation();
+  isDragOver.value = true;
+}
+
+function handleDragLeave(e: DragEvent): void {
+  e.preventDefault();
+  e.stopPropagation();
+  isDragOver.value = false;
 }
 
 async function handleDrop(e: DragEvent): Promise<void> {
   e.preventDefault();
   e.stopPropagation();
+  isDragOver.value = false;
 
   const files = e.dataTransfer?.files;
   if (!files || files.length === 0) return;
@@ -192,129 +215,220 @@ function handleKeyDown(e: KeyboardEvent): void {
   } else if (isCtrl && e.key === 'w') {
     e.preventDefault();
     handleCloseCard();
+  } else if (isCtrl && e.key === '=') {
+    e.preventDefault();
+    store.zoomIn();
+  } else if (isCtrl && e.key === '-') {
+    e.preventDefault();
+    store.zoomOut();
+  } else if (isCtrl && e.key === '0') {
+    e.preventDefault();
+    store.zoomReset();
   } else if (e.key === 'F11') {
     e.preventDefault();
     window.electronAPI?.window.fullscreen();
   }
 }
 
-// ========== 窗口大小监听 ==========
+// ========== iframe 滚轮穿透 ==========
 
-function handleResize(): void {
-  windowWidth.value = window.innerWidth;
+/**
+ * 将 iframe 内部的滚轮事件转发到外层桌面滚动容器。
+ *
+ * 问题：每个基础卡片在独立 iframe 中渲染，iframe 会捕获滚轮事件。
+ * 当鼠标位于 iframe 区域上方时，用户滚动滚轮无法滚动外层的卡片/桌面。
+ *
+ * 解决：监听 iframe 通过 postMessage 转发的滚轮事件，
+ * 在宿主页面重新派发，使外层桌面容器正常滚动。
+ */
+const desktopRef = ref<HTMLElement | null>(null);
+
+function handleIframeWheelMessage(event: MessageEvent): void {
+  const data = event.data;
+  if (
+    data &&
+    typeof data === 'object' &&
+    data.type === 'chips-card-wheel' &&
+    typeof data.deltaY === 'number'
+  ) {
+    desktopRef.value?.scrollBy({
+      top: data.deltaY,
+      behavior: 'auto',
+    });
+  }
+}
+
+/**
+ * 为已渲染的 iframe 注入滚轮转发脚本。
+ *
+ * 使用 MutationObserver 监听卡片容器中新增的 iframe 元素，
+ * 在 iframe 加载完成后注入滚轮事件转发脚本。
+ */
+let iframeObserver: MutationObserver | null = null;
+
+function injectWheelForward(iframe: HTMLIFrameElement): void {
+  iframe.addEventListener('load', () => {
+    try {
+      const iframeDoc = iframe.contentDocument;
+      if (!iframeDoc) return;
+
+      const script = iframeDoc.createElement('script');
+      script.textContent = `
+        document.addEventListener('wheel', function(e) {
+          window.parent.postMessage({
+            type: 'chips-card-wheel',
+            deltaX: e.deltaX,
+            deltaY: e.deltaY,
+            deltaMode: e.deltaMode
+          }, '*');
+        }, { passive: true });
+      `;
+      iframeDoc.body.appendChild(script);
+    } catch {
+      // 跨域 iframe 无法注入，忽略
+    }
+  });
+}
+
+function setupIframeWheelObserver(): void {
+  if (!contentRef.value) return;
+
+  // 为已有的 iframe 注入
+  const existingIframes = contentRef.value.querySelectorAll('iframe');
+  existingIframes.forEach((iframe) => injectWheelForward(iframe as HTMLIFrameElement));
+
+  // 监听新增的 iframe
+  iframeObserver = new MutationObserver((mutations) => {
+    for (const mutation of mutations) {
+      for (const node of mutation.addedNodes) {
+        if (node instanceof HTMLElement) {
+          if (node.tagName === 'IFRAME') {
+            injectWheelForward(node as HTMLIFrameElement);
+          }
+          // 子树中的 iframe
+          const childIframes = node.querySelectorAll?.('iframe');
+          childIframes?.forEach((iframe) => injectWheelForward(iframe as HTMLIFrameElement));
+        }
+      }
+    }
+  });
+
+  iframeObserver.observe(contentRef.value, { childList: true, subtree: true });
 }
 
 // ========== 生命周期 ==========
 
 onMounted(() => {
   window.addEventListener('keydown', handleKeyDown);
-  window.addEventListener('resize', handleResize);
-  
+  window.addEventListener('message', handleIframeWheelMessage);
+
   if (store.theme === 'system') {
     window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
       if (store.theme === 'system') applyTheme('system');
     });
   }
+
+  // 渲染完成后设置 iframe 滚轮监听
+  setupIframeWheelObserver();
 });
 
 onUnmounted(() => {
   window.removeEventListener('keydown', handleKeyDown);
-  window.removeEventListener('resize', handleResize);
+  window.removeEventListener('message', handleIframeWheelMessage);
+  iframeObserver?.disconnect();
+  iframeObserver = null;
   cardService.destroy();
 });
 </script>
 
 <template>
-  <div
-    class="viewer"
-    :class="{ 'viewer--with-background': showBackground }"
-    @dragover="handleDragOver"
-    @drop="handleDrop"
-  >
-    <!-- 背景桌面 -->
+  <ChipsProvider>
     <div
-      v-if="showBackground"
-      class="viewer-desktop"
-    />
+      class="viewer"
+      :class="{ 'viewer--drag-over': isDragOver }"
+      @dragover="handleDragOver"
+      @dragleave="handleDragLeave"
+      @drop="handleDrop"
+    >
+      <!-- 窗口拖拽区域（无框窗口的标题栏替代） -->
+      <div class="viewer-drag-region" />
 
-    <!-- 卡片容器包装器 -->
-    <div class="viewer-wrapper">
-      <!-- 内容区 -->
-      <main class="viewer-content">
+      <!-- 桌面背景 + 卡片容器 -->
+      <main ref="desktopRef" class="viewer-desktop">
         <!--
-          状态覆盖层（绝对定位在卡片容器上方）
+          状态覆盖层（绝对定位在桌面上方）
           卡片容器始终保持在 DOM 中且参与布局，确保 iframe 渲染时能获得正确尺寸。
           状态覆盖层通过 z-index 遮盖在容器之上。
         -->
 
         <!-- 空状态覆盖层 -->
-        <div
-          v-if="store.isEmpty"
-          class="viewer-overlay viewer-empty"
-        >
-          <div class="viewer-empty__icon">
-            📄
-          </div>
-          <div class="viewer-empty__text">
-            打开一个 .card 文件开始查看
-          </div>
-          <div class="viewer-empty__hint">
-            拖拽文件到此处，或按 Ctrl+O 打开
-          </div>
-          <button
-            class="viewer-empty__btn"
-            @click="handleOpenFile"
-          >
-            打开文件
-          </button>
+        <div v-if="store.isEmpty" class="viewer-overlay viewer-empty">
+          <Empty description="Open a .card file to view">
+            <template #image>
+              <div class="viewer-empty__icon">
+                <svg width="64" height="64" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+                  <rect x="8" y="4" width="48" height="56" rx="6" stroke="currentColor" stroke-width="2" fill="none" opacity="0.3" />
+                  <rect x="14" y="14" width="36" height="4" rx="2" fill="currentColor" opacity="0.2" />
+                  <rect x="14" y="24" width="28" height="4" rx="2" fill="currentColor" opacity="0.15" />
+                  <rect x="14" y="34" width="32" height="4" rx="2" fill="currentColor" opacity="0.1" />
+                </svg>
+              </div>
+            </template>
+            <template #description>
+              <div class="viewer-empty__content">
+                <p class="viewer-empty__text">Open a .card file to view</p>
+                <p class="viewer-empty__hint">Drag &amp; drop a file here, or press Ctrl+O to open</p>
+              </div>
+            </template>
+            <Button type="primary" @click="handleOpenFile">Open File</Button>
+          </Empty>
         </div>
 
         <!-- 加载中覆盖层 -->
-        <div
-          v-if="store.isLoading"
-          class="viewer-overlay viewer-loading"
-        >
-          <div class="viewer-loading__spinner" />
-          <div class="viewer-loading__text">
-            加载中...
-          </div>
+        <div v-if="store.isLoading" class="viewer-overlay viewer-loading">
+          <Loading :loading="true" tip="Loading..." />
         </div>
 
         <!-- 错误覆盖层 -->
-        <div
-          v-if="store.hasError"
-          class="viewer-overlay viewer-error"
-        >
-          <div class="viewer-error__icon">
-            ❌
-          </div>
-          <div class="viewer-error__text">
-            {{ store.errorMessage }}
-          </div>
-          <div class="viewer-error__actions">
-            <button
-              class="viewer-error__btn"
-              @click="handleCloseCard"
-            >
-              关闭
-            </button>
-            <button
-              class="viewer-error__btn viewer-error__btn--primary"
-              @click="handleOpenFile"
-            >
-              打开其他文件
-            </button>
+        <div v-if="store.hasError" class="viewer-overlay viewer-error">
+          <div class="viewer-error__container">
+            <div class="viewer-error__icon">
+              <svg width="48" height="48" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <circle cx="24" cy="24" r="20" stroke="#e53e3e" stroke-width="2" fill="none" />
+                <path d="M24 14v14" stroke="#e53e3e" stroke-width="2" stroke-linecap="round" />
+                <circle cx="24" cy="34" r="1.5" fill="#e53e3e" />
+              </svg>
+            </div>
+            <p class="viewer-error__text">{{ store.errorMessage }}</p>
+            <div class="viewer-error__actions">
+              <Button @click="handleCloseCard">Close</Button>
+              <Button type="primary" @click="handleOpenFile">Open Another</Button>
+            </div>
           </div>
         </div>
 
-        <!-- 卡片渲染容器（始终可见，不使用 display:none） -->
-        <div
-          ref="contentRef"
-          class="viewer-card-container"
-        />
+        <!-- 卡片展示区域 -->
+        <div class="viewer-card-wrapper">
+          <div
+            ref="contentRef"
+            class="viewer-card-container"
+            :style="cardContainerStyle"
+          />
+        </div>
       </main>
+
+      <!-- 拖拽悬停提示 -->
+      <div v-if="isDragOver" class="viewer-drop-hint">
+        <div class="viewer-drop-hint__content">
+          <svg width="40" height="40" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <rect x="4" y="4" width="32" height="32" rx="4" stroke="currentColor" stroke-width="2" stroke-dasharray="4 3" fill="none" />
+            <path d="M20 12v16M12 20h16" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+          </svg>
+          <p>Drop .card file here</p>
+        </div>
+      </div>
     </div>
-  </div>
+  </ChipsProvider>
 </template>
 
 <style>
@@ -325,104 +439,232 @@ body {
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', 'Microsoft YaHei', sans-serif;
   font-size: 14px;
   line-height: 1.5;
-  color: var(--text-color);
-  background-color: var(--bg-color);
+  color: var(--viewer-text-color);
+  background-color: var(--viewer-desktop-bg);
   -webkit-font-smoothing: antialiased;
 }
 #app { height: 100%; }
 
 /* ========== CSS 变量 - 亮色主题 ========== */
 :root {
-  --primary-color: #1890ff;
-  --primary-color-hover: #40a9ff;
-  --text-color: #333;
-  --text-color-secondary: #666;
-  --text-color-tertiary: #999;
-  --bg-color: #ffffff;
-  --bg-color-secondary: #f5f5f5;
-  --bg-desktop: #e8e8e8;
-  --border-color: #e0e0e0;
-  --card-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+  --viewer-primary-color: #4f7cff;
+  --viewer-primary-color-hover: #6b93ff;
+  --viewer-text-color: #333333;
+  --viewer-text-color-secondary: #666666;
+  --viewer-text-color-tertiary: #999999;
+  --viewer-desktop-bg: #eef1f5;
+  --viewer-card-bg: #ffffff;
+  --viewer-card-shadow: 0 4px 24px rgba(0, 0, 0, 0.08);
+  --viewer-card-radius: 16px;
+  --viewer-card-max-width: 520px;
+  --viewer-card-padding-x: 20px;
+  --viewer-card-padding-y: 24px;
+  --viewer-titlebar-height: 32px;
+  --viewer-titlebar-bg: rgba(238, 241, 245, 0.75);
+  --viewer-titlebar-border: rgba(0, 0, 0, 0.06);
+  --viewer-border-color: #e5e7eb;
+  --viewer-overlay-bg: rgba(238, 241, 245, 0.92);
+  --viewer-drop-overlay-bg: rgba(79, 124, 255, 0.06);
+  --viewer-drop-border-color: var(--viewer-primary-color);
 }
 
 /* ========== CSS 变量 - 暗色主题 ========== */
 [data-theme='dark'] {
-  --text-color: #e0e0e0;
-  --text-color-secondary: #a0a0a0;
-  --text-color-tertiary: #707070;
-  --bg-color: #1a1a1a;
-  --bg-color-secondary: #252525;
-  --bg-desktop: #2a2a2a;
-  --border-color: #404040;
-  --card-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+  --viewer-text-color: #e0e0e0;
+  --viewer-text-color-secondary: #a0a0a0;
+  --viewer-text-color-tertiary: #707070;
+  --viewer-desktop-bg: #1e1e22;
+  --viewer-card-bg: #2a2a2e;
+  --viewer-card-shadow: 0 4px 24px rgba(0, 0, 0, 0.3);
+  --viewer-titlebar-bg: rgba(30, 30, 34, 0.75);
+  --viewer-titlebar-border: rgba(255, 255, 255, 0.06);
+  --viewer-border-color: #3a3a3e;
+  --viewer-overlay-bg: rgba(30, 30, 34, 0.92);
+  --viewer-drop-overlay-bg: rgba(79, 124, 255, 0.08);
 }
 
 /* ========== 滚动条 ========== */
-::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { background: var(--border-color); border-radius: 4px; }
-::-webkit-scrollbar-thumb:hover { background: var(--text-color-tertiary); }
+::-webkit-scrollbar-thumb { background: rgba(0, 0, 0, 0.15); border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(0, 0, 0, 0.25); }
+[data-theme='dark'] ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.15); }
+[data-theme='dark'] ::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.25); }
+
+/* ========== 薯片组件库样式补充（无样式组件需要宿主提供基础样式） ========== */
+
+/* ChipsProvider 容器 */
+.chips-provider {
+  height: 100%;
+  display: contents;
+}
+
+/* Empty 组件样式 */
+.chips-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  padding: 40px 24px;
+}
+
+.chips-empty__image {
+  color: var(--viewer-text-color-tertiary);
+}
+
+.chips-empty__description {
+  text-align: center;
+}
+
+.chips-empty__footer {
+  margin-top: 8px;
+}
+
+/* Button 组件样式 */
+.chips-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 24px;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.5;
+  border: 1px solid var(--viewer-border-color);
+  border-radius: 8px;
+  background: var(--viewer-card-bg);
+  color: var(--viewer-text-color);
+  cursor: pointer;
+  transition: all 0.2s ease;
+  user-select: none;
+  outline: none;
+}
+
+.chips-button:hover {
+  border-color: var(--viewer-primary-color);
+  color: var(--viewer-primary-color);
+}
+
+.chips-button:active {
+  transform: scale(0.97);
+}
+
+.chips-button--primary {
+  background: var(--viewer-primary-color);
+  border-color: var(--viewer-primary-color);
+  color: #ffffff;
+}
+
+.chips-button--primary:hover {
+  background: var(--viewer-primary-color-hover);
+  border-color: var(--viewer-primary-color-hover);
+  color: #ffffff;
+}
+
+.chips-button--disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.chips-button--disabled:hover {
+  transform: none;
+}
+
+/* Loading 组件样式 */
+.chips-loading {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+}
+
+.chips-loading__content {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+}
+
+.chips-loading__spinner {
+  width: 32px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* 默认 Loading 旋转动画（组件库无样式，需宿主提供） */
+.chips-loading__spinner::after {
+  content: '';
+  display: block;
+  width: 28px;
+  height: 28px;
+  border: 3px solid var(--viewer-border-color);
+  border-top-color: var(--viewer-primary-color);
+  border-radius: 50%;
+  animation: viewer-spin 0.8s linear infinite;
+}
+
+@keyframes viewer-spin { to { transform: rotate(360deg); } }
+
+.chips-loading__text {
+  color: var(--viewer-text-color-secondary);
+  font-size: 14px;
+}
 </style>
 
 <style scoped>
-/* ========== 主布局 ========== */
+/* ========== 根布局 ========== */
 .viewer {
   height: 100%;
   display: flex;
-  align-items: center;
-  justify-content: center;
+  flex-direction: column;
   overflow: hidden;
   position: relative;
-  background: var(--bg-color);
 }
 
-/* 有背景模式：显示灰色桌面背景 */
-.viewer--with-background {
-  background: var(--bg-desktop);
+/* ========== 窗口标题栏（无框窗口的拖拽区域） ========== */
+.viewer-drag-region {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--viewer-titlebar-height);
+  -webkit-app-region: drag;
+  z-index: 100;
+  pointer-events: auto;
+  /*
+   * 半透明毛玻璃背景：
+   * - 始终可见，让用户感知到标题栏的存在
+   * - 毛玻璃效果让滚动内容在背后产生模糊层，视觉分层清晰
+   * - 底部 1px 分隔线增强边界感
+   */
+  background: var(--viewer-titlebar-bg);
+  backdrop-filter: saturate(180%) blur(12px);
+  -webkit-backdrop-filter: saturate(180%) blur(12px);
+  border-bottom: 1px solid var(--viewer-titlebar-border);
 }
 
-/* ========== 背景桌面 ========== */
+/* ========== 桌面背景区域 ========== */
 .viewer-desktop {
-  position: absolute;
-  inset: 0;
-  background: var(--bg-desktop);
-  z-index: 0;
-}
-
-/* ========== 卡片包装器 ========== */
-.viewer-wrapper {
-  width: 100%;
-  height: 100%;
+  flex: 1;
+  overflow-y: auto;
+  overflow-x: hidden;
+  position: relative;
+  background: var(--viewer-desktop-bg);
   display: flex;
-  align-items: center;
   justify-content: center;
-  z-index: 1;
-  position: relative;
+  align-items: flex-start;
+  /*
+   * 顶部 padding 包含标题栏高度，确保内容不被窗口控制按钮遮挡。
+   * 公式：标题栏高度 + 视觉间距
+   */
+  padding: calc(var(--viewer-titlebar-height) + 16px) 24px 40px;
 }
 
-/* 宽窗口模式：卡片有边距和阴影 */
-.viewer--with-background .viewer-wrapper {
-  padding: 32px;
-}
-
-/* ========== 内容区 ========== */
-.viewer-content {
-  width: 100%;
-  height: 100%;
-  overflow: auto;
-  position: relative;
-  background: var(--bg-color);
-}
-
-/* 宽窗口模式：卡片有阴影和圆角，竖屏比例 */
-.viewer--with-background .viewer-content {
-  max-width: 680px;
-  max-height: calc(100vh - 64px);
-  border-radius: 8px;
-  box-shadow: var(--card-shadow);
-}
-
-/* ========== 状态覆盖层（绝对定位在卡片容器上方） ========== */
+/* ========== 状态覆盖层 ========== */
 .viewer-overlay {
   position: absolute;
   inset: 0;
@@ -431,63 +673,201 @@ body {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  background: var(--bg-color-secondary);
+  background: var(--viewer-overlay-bg);
+  backdrop-filter: blur(4px);
 }
 
 /* ========== 空状态 ========== */
-.viewer-empty { gap: 12px; }
-.viewer-empty__icon { font-size: 48px; opacity: 0.6; }
-.viewer-empty__text { font-size: 16px; color: var(--text-color-secondary); }
-.viewer-empty__hint { font-size: 13px; color: var(--text-color-tertiary); }
-.viewer-empty__btn {
-  margin-top: 8px;
-  padding: 8px 24px;
-  font-size: 14px;
-  color: #fff;
-  background: var(--primary-color);
-  border: none;
-  border-radius: 6px;
-  cursor: pointer;
-  transition: background 0.15s;
+.viewer-empty__icon {
+  color: var(--viewer-text-color-tertiary);
+  opacity: 0.6;
 }
-.viewer-empty__btn:hover { background: var(--primary-color-hover); }
+
+.viewer-empty__content {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.viewer-empty__text {
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--viewer-text-color-secondary);
+}
+
+.viewer-empty__hint {
+  font-size: 13px;
+  color: var(--viewer-text-color-tertiary);
+}
 
 /* ========== 加载中 ========== */
-.viewer-loading { gap: 16px; }
-.viewer-loading__spinner {
-  width: 32px;
-  height: 32px;
-  border: 3px solid var(--border-color);
-  border-top-color: var(--primary-color);
-  border-radius: 50%;
-  animation: spin 0.8s linear infinite;
+.viewer-loading {
+  gap: 16px;
 }
-@keyframes spin { to { transform: rotate(360deg); } }
-.viewer-loading__text { color: var(--text-color-secondary); font-size: 14px; }
 
 /* ========== 错误状态 ========== */
-.viewer-error { gap: 12px; padding: 24px; text-align: center; }
-.viewer-error__icon { font-size: 36px; }
-.viewer-error__text { color: #d32f2f; max-width: 480px; word-break: break-word; }
-.viewer-error__actions { display: flex; gap: 12px; margin-top: 8px; }
-.viewer-error__btn {
-  padding: 6px 20px;
-  font-size: 13px;
-  border: 1px solid var(--border-color);
-  background: var(--bg-color);
-  color: var(--text-color);
-  border-radius: 4px;
-  cursor: pointer;
-}
-.viewer-error__btn--primary {
-  background: var(--primary-color);
-  border-color: var(--primary-color);
-  color: #fff;
+.viewer-error__container {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  padding: 32px;
+  max-width: 480px;
+  text-align: center;
 }
 
-/* ========== 卡片容器（始终可见，不使用 display:none） ========== */
+.viewer-error__icon {
+  flex-shrink: 0;
+}
+
+.viewer-error__text {
+  color: #e53e3e;
+  font-size: 14px;
+  word-break: break-word;
+  line-height: 1.6;
+}
+
+.viewer-error__actions {
+  display: flex;
+  gap: 12px;
+  margin-top: 4px;
+}
+
+/* ========== 卡片展示区域 ========== */
+.viewer-card-wrapper {
+  width: 100%;
+  max-width: var(--viewer-card-max-width);
+  /*
+   * 最小高度 = 视口 - 标题栏 - 桌面上下 padding
+   * 确保卡片在内容较少时也有足够的视觉高度
+   */
+  min-height: calc(100vh - var(--viewer-titlebar-height) - 72px);
+  background: var(--viewer-card-bg);
+  border-radius: var(--viewer-card-radius);
+  box-shadow: var(--viewer-card-shadow);
+  /*
+   * 不能使用 overflow: hidden ！
+   *
+   * iframe 高度由 SDK 的 resize 脚本动态设置（通过 postMessage 通知宿主）。
+   * 如果此处使用 overflow: hidden，iframe 内容会被截断，
+   * 尤其是窄窗口 align-items: stretch 下，wrapper 高度被限制在
+   * desktop 容器高度内，超出的内容直接被裁切，滚动失效。
+   *
+   * 正确做法：让内容自然撑开 wrapper 高度，
+   * 滚动统一由外层 viewer-desktop（overflow-y: auto）负责。
+   * 由于 padding >= 圆角半径，内容不会触碰圆角区域，无需裁切。
+   */
+  overflow: visible;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  /*
+   * 内边距：
+   * - 上下 padding 至少 >= 圆角半径，避免内容被圆角裁切
+   * - 左右 padding 给内容与容器边缘留出呼吸空间
+   */
+  padding: var(--viewer-card-padding-y) var(--viewer-card-padding-x);
+}
+
+/* 卡片渲染容器 */
 .viewer-card-container {
   width: 100%;
-  min-height: 100%;
+  flex: 1;
+  /*
+   * 防止 iframe 等子元素设置了自身 overflow 导致出现多余滚动条。
+   * 所有滚动统一由外层 viewer-desktop 控制。
+   */
+  overflow: visible;
+}
+
+/* ========== 拖拽悬停提示 ========== */
+.viewer-drop-hint {
+  position: absolute;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--viewer-drop-overlay-bg);
+  border: 2px dashed var(--viewer-drop-border-color);
+  border-radius: 12px;
+  margin: 8px;
+  backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+
+.viewer-drop-hint__content {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  color: var(--viewer-primary-color);
+  font-size: 15px;
+  font-weight: 500;
+}
+
+/* ========== 响应式设计 ========== */
+
+/*
+ * 响应式策略：
+ * - 窄窗口（< 640px）：卡片铺满整个窗口，无桌面背景、无圆角、无阴影
+ * - 中等窗口（640px ~ 900px）：显示桌面背景，卡片有圆角阴影，适当缩小间距
+ * - 宽窗口（> 900px）：完整桌面背景体验，卡片居中显示
+ */
+
+/* 窄窗口：全屏卡片模式，无桌面背景 */
+@media (max-width: 639px) {
+  .viewer-desktop {
+    /*
+     * 窄窗口下卡片铺满窗口，无桌面间距。
+     * 但顶部仍需保留标题栏高度，否则内容会被窗口控制按钮遮挡。
+     *
+     * 注意：不使用 align-items: stretch！
+     * stretch 会让 flex 子项高度被限制在容器可视高度内，
+     * 导致 iframe 内容无法撑开容器从而滚动失效。
+     * 改用 align-items: flex-start，让 wrapper 宽度由自身 width:100% 控制。
+     */
+    padding: var(--viewer-titlebar-height) 0 0;
+    align-items: flex-start;
+  }
+
+  .viewer-card-wrapper {
+    max-width: 100%;
+    /*
+     * 窄窗口不设最小高度限制，让内容自然撑开。
+     * 内容少时卡片高度由内容决定，内容多时自然超出可视区触发外层滚动。
+     */
+    min-height: auto;
+    border-radius: 0;
+    box-shadow: none;
+    /*
+     * 窄窗口无圆角，但仍保留上下内边距作为安全区。
+     * 上方安全区也为标题栏区域下方提供视觉过渡。
+     */
+    padding: 12px var(--viewer-card-padding-x) var(--viewer-card-padding-y);
+  }
+}
+
+/* 中等窗口 */
+@media (min-width: 640px) and (max-width: 899px) {
+  .viewer-desktop {
+    padding: calc(var(--viewer-titlebar-height) + 8px) 16px 24px;
+  }
+
+  .viewer-card-wrapper {
+    min-height: calc(100vh - var(--viewer-titlebar-height) - 32px);
+  }
+}
+
+/* 宽窗口 */
+@media (min-width: 900px) {
+  .viewer-desktop {
+    padding: calc(var(--viewer-titlebar-height) + 16px) 32px 40px;
+  }
+
+  .viewer-card-wrapper {
+    min-height: calc(100vh - var(--viewer-titlebar-height) - 56px);
+  }
 }
 </style>

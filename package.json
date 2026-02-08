@@ -18,6 +18,7 @@
   },
   "dependencies": {
     "@chips/sdk": "workspace:*",
+    "@chips/components": "workspace:*",
     "pinia": "^2.1.0",
     "vue": "^3.4.0"
   },
