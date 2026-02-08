@@ -2,18 +2,22 @@
 /**
  * Chips Viewer 根组件
  *
- * 简洁的卡片查看器：
- * - 顶部标题栏（卡片名称 + 窗口控制按钮）
- * - 中间内容区（卡片渲染 / 空状态 / 加载中 / 错误）
- * - 底部状态栏（文件路径 + 缩放控制）
+ * 简洁的卡片查看器，采用响应式设计：
+ * - 窄窗口（< 800px）：无背景，卡片充满整个窗口
+ * - 宽窗口（>= 800px）：灰色背景桌面，卡片居中显示
+ * - 中间内容区：卡片渲染 / 空状态 / 加载中 / 错误
  */
-import { onMounted, onUnmounted, watch, ref, nextTick } from 'vue';
+import { onMounted, onUnmounted, watch, ref, nextTick, computed } from 'vue';
 import { useViewerStore } from './store';
 import { getCardService } from './services';
 
 const store = useViewerStore();
 const cardService = getCardService();
 const contentRef = ref<HTMLElement | null>(null);
+const windowWidth = ref(window.innerWidth);
+
+// 响应式断点：宽度小于800px时不显示背景
+const showBackground = computed(() => windowWidth.value >= 800);
 
 // ========== 主题管理 ==========
 
@@ -188,25 +192,24 @@ function handleKeyDown(e: KeyboardEvent): void {
   } else if (isCtrl && e.key === 'w') {
     e.preventDefault();
     handleCloseCard();
-  } else if (isCtrl && e.key === '=') {
-    e.preventDefault();
-    store.zoomIn();
-  } else if (isCtrl && e.key === '-') {
-    e.preventDefault();
-    store.zoomOut();
-  } else if (isCtrl && e.key === '0') {
-    e.preventDefault();
-    store.zoomReset();
   } else if (e.key === 'F11') {
     e.preventDefault();
     window.electronAPI?.window.fullscreen();
   }
 }
 
+// ========== 窗口大小监听 ==========
+
+function handleResize(): void {
+  windowWidth.value = window.innerWidth;
+}
+
 // ========== 生命周期 ==========
 
 onMounted(() => {
   window.addEventListener('keydown', handleKeyDown);
+  window.addEventListener('resize', handleResize);
+  
   if (store.theme === 'system') {
     window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
       if (store.theme === 'system') applyTheme('system');
@@ -216,6 +219,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', handleKeyDown);
+  window.removeEventListener('resize', handleResize);
   cardService.destroy();
 });
 </script>
@@ -223,93 +227,93 @@ onUnmounted(() => {
 <template>
   <div
     class="viewer"
+    :class="{ 'viewer--with-background': showBackground }"
     @dragover="handleDragOver"
     @drop="handleDrop"
   >
-    <!-- 标题栏 -->
-    <header class="viewer-header">
-      <div class="viewer-header__left">
-        <button class="viewer-header__btn" title="Open File (Ctrl+O)" @click="handleOpenFile">
-          <span class="viewer-header__icon">📂</span>
-        </button>
-        <span v-if="store.cardName" class="viewer-header__title">{{ store.cardName }}</span>
-        <span v-else class="viewer-header__title viewer-header__title--empty">Chips Viewer</span>
-      </div>
-      <div class="viewer-header__right">
-        <button
-          class="viewer-header__btn"
-          title="Toggle Theme"
-          @click="store.setTheme(store.theme === 'dark' ? 'light' : 'dark')"
+    <!-- 背景桌面 -->
+    <div
+      v-if="showBackground"
+      class="viewer-desktop"
+    />
+
+    <!-- 卡片容器包装器 -->
+    <div class="viewer-wrapper">
+      <!-- 内容区 -->
+      <main class="viewer-content">
+        <!--
+          状态覆盖层（绝对定位在卡片容器上方）
+          卡片容器始终保持在 DOM 中且参与布局，确保 iframe 渲染时能获得正确尺寸。
+          状态覆盖层通过 z-index 遮盖在容器之上。
+        -->
+
+        <!-- 空状态覆盖层 -->
+        <div
+          v-if="store.isEmpty"
+          class="viewer-overlay viewer-empty"
         >
-          <span class="viewer-header__icon">{{ store.theme === 'dark' ? '☀️' : '🌙' }}</span>
-        </button>
-        <button class="viewer-header__btn viewer-header__btn--window" @click="window.electronAPI?.window.minimize()">
-          <span class="viewer-header__icon">—</span>
-        </button>
-        <button class="viewer-header__btn viewer-header__btn--window" @click="window.electronAPI?.window.maximize()">
-          <span class="viewer-header__icon">□</span>
-        </button>
-        <button class="viewer-header__btn viewer-header__btn--close" @click="window.electronAPI?.window.close()">
-          <span class="viewer-header__icon">✕</span>
-        </button>
-      </div>
-    </header>
-
-    <!-- 内容区 -->
-    <main class="viewer-content">
-      <!--
-        状态覆盖层（绝对定位在卡片容器上方）
-        卡片容器始终保持在 DOM 中且参与布局，确保 iframe 渲染时能获得正确尺寸。
-        状态覆盖层通过 z-index 遮盖在容器之上。
-      -->
-
-      <!-- 空状态覆盖层 -->
-      <div v-if="store.isEmpty" class="viewer-overlay viewer-empty">
-        <div class="viewer-empty__icon">📄</div>
-        <div class="viewer-empty__text">Open a .card file to view</div>
-        <div class="viewer-empty__hint">
-          Drag &amp; drop a file here, or press Ctrl+O to open
-        </div>
-        <button class="viewer-empty__btn" @click="handleOpenFile">Open File</button>
-      </div>
-
-      <!-- 加载中覆盖层 -->
-      <div v-if="store.isLoading" class="viewer-overlay viewer-loading">
-        <div class="viewer-loading__spinner" />
-        <div class="viewer-loading__text">Loading...</div>
-      </div>
-
-      <!-- 错误覆盖层 -->
-      <div v-if="store.hasError" class="viewer-overlay viewer-error">
-        <div class="viewer-error__icon">❌</div>
-        <div class="viewer-error__text">{{ store.errorMessage }}</div>
-        <div class="viewer-error__actions">
-          <button class="viewer-error__btn" @click="handleCloseCard">Close</button>
-          <button class="viewer-error__btn viewer-error__btn--primary" @click="handleOpenFile">
-            Open Another
+          <div class="viewer-empty__icon">
+            📄
+          </div>
+          <div class="viewer-empty__text">
+            打开一个 .card 文件开始查看
+          </div>
+          <div class="viewer-empty__hint">
+            拖拽文件到此处，或按 Ctrl+O 打开
+          </div>
+          <button
+            class="viewer-empty__btn"
+            @click="handleOpenFile"
+          >
+            打开文件
           </button>
         </div>
-      </div>
 
-      <!-- 卡片渲染容器（始终可见，不使用 display:none） -->
-      <div
-        ref="contentRef"
-        class="viewer-card-container"
-        :style="{ transform: `scale(${store.zoom / 100})`, transformOrigin: 'top center' }"
-      />
-    </main>
+        <!-- 加载中覆盖层 -->
+        <div
+          v-if="store.isLoading"
+          class="viewer-overlay viewer-loading"
+        >
+          <div class="viewer-loading__spinner" />
+          <div class="viewer-loading__text">
+            加载中...
+          </div>
+        </div>
 
-    <!-- 状态栏 -->
-    <footer class="viewer-footer">
-      <span v-if="store.filePath" class="viewer-footer__path">{{ store.filePath }}</span>
-      <span class="viewer-footer__spacer" />
-      <span class="viewer-footer__zoom">
-        <button class="viewer-footer__zoom-btn" @click="store.zoomOut()">−</button>
-        <span class="viewer-footer__zoom-value">{{ store.zoom }}%</span>
-        <button class="viewer-footer__zoom-btn" @click="store.zoomIn()">+</button>
-        <button class="viewer-footer__zoom-btn" @click="store.zoomReset()" title="Reset zoom">↺</button>
-      </span>
-    </footer>
+        <!-- 错误覆盖层 -->
+        <div
+          v-if="store.hasError"
+          class="viewer-overlay viewer-error"
+        >
+          <div class="viewer-error__icon">
+            ❌
+          </div>
+          <div class="viewer-error__text">
+            {{ store.errorMessage }}
+          </div>
+          <div class="viewer-error__actions">
+            <button
+              class="viewer-error__btn"
+              @click="handleCloseCard"
+            >
+              关闭
+            </button>
+            <button
+              class="viewer-error__btn viewer-error__btn--primary"
+              @click="handleOpenFile"
+            >
+              打开其他文件
+            </button>
+          </div>
+        </div>
+
+        <!-- 卡片渲染容器（始终可见，不使用 display:none） -->
+        <div
+          ref="contentRef"
+          class="viewer-card-container"
+        />
+      </main>
+    </div>
   </div>
 </template>
 
@@ -336,9 +340,9 @@ body {
   --text-color-tertiary: #999;
   --bg-color: #ffffff;
   --bg-color-secondary: #f5f5f5;
+  --bg-desktop: #e8e8e8;
   --border-color: #e0e0e0;
-  --header-height: 40px;
-  --footer-height: 24px;
+  --card-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
 }
 
 /* ========== CSS 变量 - 暗色主题 ========== */
@@ -348,7 +352,9 @@ body {
   --text-color-tertiary: #707070;
   --bg-color: #1a1a1a;
   --bg-color-secondary: #252525;
+  --bg-desktop: #2a2a2a;
   --border-color: #404040;
+  --card-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
 }
 
 /* ========== 滚动条 ========== */
@@ -359,78 +365,61 @@ body {
 </style>
 
 <style scoped>
-/* ========== 布局 ========== */
+/* ========== 主布局 ========== */
 .viewer {
   height: 100%;
   display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-/* ========== 标题栏 ========== */
-.viewer-header {
-  height: var(--header-height);
-  display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 0 8px;
-  border-bottom: 1px solid var(--border-color);
+  justify-content: center;
+  overflow: hidden;
+  position: relative;
   background: var(--bg-color);
-  -webkit-app-region: drag;
-  user-select: none;
-  flex-shrink: 0;
 }
 
-.viewer-header__left,
-.viewer-header__right {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  -webkit-app-region: no-drag;
+/* 有背景模式：显示灰色桌面背景 */
+.viewer--with-background {
+  background: var(--bg-desktop);
 }
 
-.viewer-header__title {
-  margin-left: 8px;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--text-color);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 400px;
-  -webkit-app-region: drag;
+/* ========== 背景桌面 ========== */
+.viewer-desktop {
+  position: absolute;
+  inset: 0;
+  background: var(--bg-desktop);
+  z-index: 0;
 }
 
-.viewer-header__title--empty {
-  color: var(--text-color-tertiary);
-}
-
-.viewer-header__btn {
-  width: 32px;
-  height: 28px;
+/* ========== 卡片包装器 ========== */
+.viewer-wrapper {
+  width: 100%;
+  height: 100%;
   display: flex;
   align-items: center;
   justify-content: center;
-  border: none;
-  background: transparent;
-  cursor: pointer;
-  border-radius: 4px;
-  font-size: 14px;
-  color: var(--text-color-secondary);
-  transition: background 0.15s;
+  z-index: 1;
+  position: relative;
 }
 
-.viewer-header__btn:hover { background: var(--bg-color-secondary); }
-.viewer-header__btn--close:hover { background: #e81123; color: #fff; }
-
-.viewer-header__icon { font-size: 12px; line-height: 1; }
+/* 宽窗口模式：卡片有边距和阴影 */
+.viewer--with-background .viewer-wrapper {
+  padding: 32px;
+}
 
 /* ========== 内容区 ========== */
 .viewer-content {
-  flex: 1;
+  width: 100%;
+  height: 100%;
   overflow: auto;
   position: relative;
-  background: var(--bg-color-secondary);
+  background: var(--bg-color);
+}
+
+/* 宽窗口模式：卡片有阴影和圆角 */
+.viewer--with-background .viewer-content {
+  max-width: 1200px;
+  max-height: calc(100vh - 64px);
+  border-radius: 8px;
+  box-shadow: var(--card-shadow);
 }
 
 /* ========== 状态覆盖层（绝对定位在卡片容器上方） ========== */
@@ -501,50 +490,4 @@ body {
   width: 100%;
   min-height: 100%;
 }
-
-/* ========== 状态栏 ========== */
-.viewer-footer {
-  height: var(--footer-height);
-  display: flex;
-  align-items: center;
-  padding: 0 12px;
-  border-top: 1px solid var(--border-color);
-  background: var(--bg-color);
-  font-size: 11px;
-  color: var(--text-color-tertiary);
-  flex-shrink: 0;
-  user-select: none;
-}
-
-.viewer-footer__path {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 50%;
-}
-
-.viewer-footer__spacer { flex: 1; }
-
-.viewer-footer__zoom { display: flex; align-items: center; gap: 4px; }
-
-.viewer-footer__zoom-btn {
-  width: 18px;
-  height: 18px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border: none;
-  background: transparent;
-  cursor: pointer;
-  font-size: 12px;
-  color: var(--text-color-tertiary);
-  border-radius: 3px;
-}
-
-.viewer-footer__zoom-btn:hover {
-  background: var(--bg-color-secondary);
-  color: var(--text-color);
-}
-
-.viewer-footer__zoom-value { min-width: 36px; text-align: center; }
 </style>
