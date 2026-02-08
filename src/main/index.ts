@@ -7,6 +7,7 @@
  * - 文件对话框（打开 .card 文件）
  * - 文件读取（将文件数据传递给渲染进程）
  * - 命令行参数处理（直接打开指定文件）
+ * - 无框窗口配置（沉浸式查看体验）
  */
 import { app, BrowserWindow, ipcMain, dialog } from 'electron';
 import { join } from 'path';
@@ -16,14 +17,22 @@ let mainWindow: BrowserWindow | null = null;
 
 /**
  * 创建主窗口
+ *
+ * 采用无框窗口设计，配合渲染进程的 CSS -webkit-app-region: drag
+ * 实现自定义标题栏拖拽区域。窗口控制按钮由系统原生提供（titleBarStyle: 'hidden'）。
  */
 function createWindow(): void {
+  const isMac = process.platform === 'darwin';
+
   mainWindow = new BrowserWindow({
-    width: 1200,
-    height: 800,
-    minWidth: 640,
+    width: 900,
+    height: 700,
+    minWidth: 360,
     minHeight: 480,
     title: 'Chips Viewer',
+    titleBarStyle: 'hidden',
+    /* macOS 红绿灯按钮叠加在内容区域上方 */
+    trafficLightPosition: isMac ? { x: 12, y: 8 } : undefined,
     webPreferences: {
       preload: join(__dirname, '../preload/index.mjs'),
       nodeIntegration: false,
@@ -31,6 +40,7 @@ function createWindow(): void {
       sandbox: false,
     },
     show: false,
+    backgroundColor: '#eef1f5',
   });
 
   // 开发模式加载 localhost，生产模式加载打包文件
