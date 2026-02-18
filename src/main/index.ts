@@ -14,6 +14,76 @@ import { join } from 'path';
 import { readFile } from 'fs/promises';
 
 let mainWindow: BrowserWindow | null = null;
+const videoWindows: Set<BrowserWindow> = new Set();
+
+interface OpenVideoPlayerPayload {
+  src: string;
+  poster?: string;
+  title?: string;
+}
+
+function createRendererEntryURL(query: Record<string, string>): string {
+  if (process.env.NODE_ENV === 'development') {
+    const url = new URL('http://localhost:5173');
+    for (const [key, value] of Object.entries(query)) {
+      if (value) {
+        url.searchParams.set(key, value);
+      }
+    }
+    return url.toString();
+  }
+
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value) {
+      params.set(key, value);
+    }
+  }
+  return `file://${join(__dirname, '../renderer/index.html')}?${params.toString()}`;
+}
+
+async function createVideoPlayerWindow(payload: OpenVideoPlayerPayload): Promise<number> {
+  if (!payload.src) {
+    throw new Error('Missing video source');
+  }
+
+  const videoWindow = new BrowserWindow({
+    width: 960,
+    height: 640,
+    minWidth: 560,
+    minHeight: 360,
+    title: payload.title ? `${payload.title} - Video Player` : 'Video Player',
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: join(__dirname, '../preload/index.mjs'),
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: false,
+    },
+    show: false,
+    backgroundColor: '#101216',
+  });
+
+  const windowURL = createRendererEntryURL({
+    mode: 'video-player',
+    src: payload.src,
+    poster: payload.poster ?? '',
+    title: payload.title ?? '',
+  });
+
+  await videoWindow.loadURL(windowURL);
+
+  videoWindow.once('ready-to-show', () => {
+    videoWindow.show();
+  });
+
+  videoWindow.on('closed', () => {
+    videoWindows.delete(videoWindow);
+  });
+
+  videoWindows.add(videoWindow);
+  return videoWindow.id;
+}
 
 /**
  * 创建主窗口
@@ -110,6 +180,16 @@ function setupIPC(): void {
     if (mainWindow && title) {
       mainWindow.setTitle(title);
     }
+  });
+
+  // 打开独立视频播放器窗口
+  ipcMain.handle('video-player:open', async (_event, payload: OpenVideoPlayerPayload) => {
+    if (!payload?.src || typeof payload.src !== 'string') {
+      throw new Error('Invalid video source');
+    }
+
+    const windowId = await createVideoPlayerWindow(payload);
+    return { windowId };
   });
 }
 

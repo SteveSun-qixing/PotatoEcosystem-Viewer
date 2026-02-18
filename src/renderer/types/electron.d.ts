@@ -16,6 +16,13 @@ declare global {
         read: (filePath: string) => Promise<ArrayBuffer>;
         getPathForFile: (file: File) => string;
       };
+      videoPlayer: {
+        open: (payload: {
+          src: string;
+          poster?: string;
+          title?: string;
+        }) => Promise<{ windowId: number }>;
+      };
       platform: string;
     };
   }

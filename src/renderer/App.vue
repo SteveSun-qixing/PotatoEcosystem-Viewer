@@ -7,19 +7,29 @@
  * - 响应式设计：窄窗口全屏卡片 / 宽窗口显示桌面背景
  * - 卡片容器采用竖屏比例，适配手机端内容布局
  * - 无菜单栏、无底部状态栏，沉浸式查看体验
- * - 集成薯片组件库（ChipsProvider、Loading、Empty、Button）
+ * - 集成薯片组件库 Button，加载态与空态采用宿主样式渲染
  */
 import { onMounted, onUnmounted, watch, ref, nextTick, computed } from 'vue';
 import { useViewerStore } from './store';
 import { getCardService } from './services';
-import { ChipsProvider, Loading, Empty, Button } from '@chips/components';
+import { Button } from '@chips/components';
+import { VideoPlayer, type VideoSource } from '@chips/foundation-video-player';
 
 const store = useViewerStore();
 const cardService = getCardService();
 const contentRef = ref<HTMLElement | null>(null);
+const detachedVideoContainerRef = ref<HTMLElement | null>(null);
+const detachedVideoPlayer = ref<VideoPlayer | null>(null);
+const detachedVideoError = ref('');
 
 /** 拖拽悬停状态 */
 const isDragOver = ref(false);
+
+const pageSearchParams = new URLSearchParams(window.location.search);
+const isVideoPlayerWindow = pageSearchParams.get('mode') === 'video-player';
+const detachedVideoTitle = pageSearchParams.get('title') || 'Video Player';
+const detachedVideoSourceURL = pageSearchParams.get('src') || '';
+const detachedVideoPoster = pageSearchParams.get('poster') || '';
 
 // ========== 主题管理 ==========
 
@@ -43,6 +53,74 @@ const cardContainerStyle = computed(() => {
     transformOrigin: 'top center',
   };
 });
+
+// ========== 独立视频播放器窗口 ==========
+
+function isAllowedVideoURL(url: string): boolean {
+  return /^(https?:|file:|blob:|data:|\/)/i.test(url);
+}
+
+async function openDetachedVideoPlayerWindow(payload: {
+  src: string;
+  poster?: string;
+  title?: string;
+}): Promise<void> {
+  if (!payload.src || !isAllowedVideoURL(payload.src)) {
+    return;
+  }
+
+  try {
+    await window.electronAPI?.videoPlayer.open(payload);
+  } catch (error) {
+    console.error('[Viewer] Open detached video player failed:', error);
+  }
+}
+
+async function initializeDetachedVideoWindow(): Promise<void> {
+  if (!isVideoPlayerWindow) {
+    return;
+  }
+
+  if (!detachedVideoSourceURL || !isAllowedVideoURL(detachedVideoSourceURL)) {
+    detachedVideoError.value = 'Invalid video source';
+    return;
+  }
+
+  if (!detachedVideoContainerRef.value) {
+    detachedVideoError.value = 'Video container unavailable';
+    return;
+  }
+
+  try {
+    const source: VideoSource = {
+      url: detachedVideoSourceURL,
+      poster: detachedVideoPoster || undefined,
+    };
+
+    const player = new VideoPlayer({
+      container: detachedVideoContainerRef.value,
+      source,
+      controls: true,
+      autoplay: true,
+      engine: 'dplayer',
+      allowNativeFallback: true,
+      hotkey: true,
+      playbackRates: [0.5, 0.75, 1, 1.25, 1.5, 2],
+      themeColor: '#4f7cff',
+      events: {
+        onError: error => {
+          detachedVideoError.value = error.message;
+        },
+      },
+    });
+
+    detachedVideoPlayer.value = player;
+    await player.ready();
+    window.electronAPI?.window.setTitle(`${detachedVideoTitle} - Chips Video Player`);
+  } catch (error) {
+    detachedVideoError.value = (error as Error).message;
+  }
+}
 
 // ========== 文件操作 ==========
 
@@ -72,13 +150,17 @@ async function openCardFile(filePath: string): Promise<void> {
   try {
     // 1. 读取文件数据
     const fileData = await window.electronAPI.file.read(filePath);
-    console.log('[Viewer] File read, size:', fileData.byteLength ?? (fileData as unknown as Uint8Array).length);
+    console.log(
+      '[Viewer] File read, size:',
+      fileData.byteLength ?? (fileData as unknown as Uint8Array).length
+    );
 
     // 2. 解析卡片
     const parser = cardService['_parser'];
-    const uint8Data = fileData instanceof ArrayBuffer
-      ? new Uint8Array(fileData)
-      : new Uint8Array(fileData as unknown as ArrayBuffer);
+    const uint8Data =
+      fileData instanceof ArrayBuffer
+        ? new Uint8Array(fileData)
+        : new Uint8Array(fileData as unknown as ArrayBuffer);
 
     const parseResult = await parser.parse({ type: 'data', data: uint8Data });
 
@@ -89,7 +171,12 @@ async function openCardFile(filePath: string): Promise<void> {
     }
 
     const cardData = parseResult.data;
-    console.log('[Viewer] Parsed card:', cardData.metadata.name, '- base cards:', cardData.baseCards.length);
+    console.log(
+      '[Viewer] Parsed card:',
+      cardData.metadata.name,
+      '- base cards:',
+      cardData.baseCards.length
+    );
     for (const bc of cardData.baseCards) {
       console.log('[Viewer]   Base card:', bc.id, bc.type, JSON.stringify(bc.config).slice(0, 100));
     }
@@ -108,11 +195,11 @@ async function openCardFile(filePath: string): Promise<void> {
     }
 
     console.log('[Viewer] Rendering into container, visible:', contentRef.value.offsetWidth > 0);
-    const mountResult = await cardService.renderParsedCard(
-      cardData,
-      contentRef.value,
-      { isolationMode: 'iframe', cardGap: 0, containerPadding: 0 }
-    );
+    const mountResult = await cardService.renderParsedCard(cardData, contentRef.value, {
+      isolationMode: 'iframe',
+      cardGap: 0,
+      containerPadding: 0,
+    });
 
     if (!mountResult.success) {
       console.error('[Viewer] Mount failed:', mountResult.error);
@@ -120,7 +207,10 @@ async function openCardFile(filePath: string): Promise<void> {
       return;
     }
 
-    console.log('[Viewer] Card rendered successfully, mounted cards:', mountResult.mountedCards?.length);
+    console.log(
+      '[Viewer] Card rendered successfully, mounted cards:',
+      mountResult.mountedCards?.length
+    );
     if (mountResult.warnings?.length) {
       console.warn('[Viewer] Warnings:', mountResult.warnings);
     }
@@ -190,10 +280,7 @@ async function handleDrop(e: DragEvent): Promise<void> {
       store.setReady(parseResult.data.metadata);
       await nextTick();
 
-      const mountResult = await cardService.renderParsedCard(
-        parseResult.data,
-        contentRef.value!,
-      );
+      const mountResult = await cardService.renderParsedCard(parseResult.data, contentRef.value!);
 
       if (!mountResult.success) {
         store.setError(mountResult.error ?? 'Card render failed');
@@ -243,7 +330,7 @@ function handleKeyDown(e: KeyboardEvent): void {
  */
 const desktopRef = ref<HTMLElement | null>(null);
 
-function handleIframeWheelMessage(event: MessageEvent): void {
+function handleIframeBridgeMessage(event: MessageEvent): void {
   const data = event.data;
   if (
     data &&
@@ -254,6 +341,21 @@ function handleIframeWheelMessage(event: MessageEvent): void {
     desktopRef.value?.scrollBy({
       top: data.deltaY,
       behavior: 'auto',
+    });
+    return;
+  }
+
+  if (
+    data &&
+    typeof data === 'object' &&
+    data.type === 'chips-card-video-click' &&
+    typeof data.src === 'string' &&
+    data.src
+  ) {
+    void openDetachedVideoPlayerWindow({
+      src: data.src,
+      poster: typeof data.poster === 'string' ? data.poster : undefined,
+      title: typeof data.title === 'string' && data.title.trim().length > 0 ? data.title : 'Video',
     });
   }
 }
@@ -282,6 +384,30 @@ function injectWheelForward(iframe: HTMLIFrameElement): void {
             deltaMode: e.deltaMode
           }, '*');
         }, { passive: true });
+
+        document.addEventListener('click', function(e) {
+          var target = e.target;
+          if (!(target instanceof Element)) return;
+
+          var video = target.closest('video');
+          if (!video) return;
+
+          var src = video.currentSrc || video.src || '';
+          if (!src) return;
+
+          var isCoverState = video.paused && (video.currentTime || 0) < 0.2;
+          if (!isCoverState) return;
+
+          e.preventDefault();
+          e.stopPropagation();
+
+          window.parent.postMessage({
+            type: 'chips-card-video-click',
+            src: src,
+            poster: video.poster || '',
+            title: document.title || ''
+          }, '*');
+        }, true);
       `;
       iframeDoc.body.appendChild(script);
     } catch {
@@ -295,10 +421,10 @@ function setupIframeWheelObserver(): void {
 
   // 为已有的 iframe 注入
   const existingIframes = contentRef.value.querySelectorAll('iframe');
-  existingIframes.forEach((iframe) => injectWheelForward(iframe as HTMLIFrameElement));
+  existingIframes.forEach(iframe => injectWheelForward(iframe as HTMLIFrameElement));
 
   // 监听新增的 iframe
-  iframeObserver = new MutationObserver((mutations) => {
+  iframeObserver = new MutationObserver(mutations => {
     for (const mutation of mutations) {
       for (const node of mutation.addedNodes) {
         if (node instanceof HTMLElement) {
@@ -307,7 +433,7 @@ function setupIframeWheelObserver(): void {
           }
           // 子树中的 iframe
           const childIframes = node.querySelectorAll?.('iframe');
-          childIframes?.forEach((iframe) => injectWheelForward(iframe as HTMLIFrameElement));
+          childIframes?.forEach(iframe => injectWheelForward(iframe as HTMLIFrameElement));
         }
       }
     }
@@ -319,8 +445,13 @@ function setupIframeWheelObserver(): void {
 // ========== 生命周期 ==========
 
 onMounted(() => {
+  if (isVideoPlayerWindow) {
+    void initializeDetachedVideoWindow();
+    return;
+  }
+
   window.addEventListener('keydown', handleKeyDown);
-  window.addEventListener('message', handleIframeWheelMessage);
+  window.addEventListener('message', handleIframeBridgeMessage);
 
   if (store.theme === 'system') {
     window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
@@ -333,8 +464,14 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  if (isVideoPlayerWindow) {
+    detachedVideoPlayer.value?.destroy();
+    detachedVideoPlayer.value = null;
+    return;
+  }
+
   window.removeEventListener('keydown', handleKeyDown);
-  window.removeEventListener('message', handleIframeWheelMessage);
+  window.removeEventListener('message', handleIframeBridgeMessage);
   iframeObserver?.disconnect();
   iframeObserver = null;
   cardService.destroy();
@@ -342,8 +479,21 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <ChipsProvider>
+  <div class="viewer-root">
+    <div v-if="isVideoPlayerWindow" class="detached-video-window">
+      <header class="detached-video-window__header">
+        <h1 class="detached-video-window__title">{{ detachedVideoTitle }}</h1>
+        <Button @click="window.electronAPI?.window.close()">Close</Button>
+      </header>
+      <div class="detached-video-window__content">
+        <div v-if="detachedVideoError" class="detached-video-window__error">
+          {{ detachedVideoError }}
+        </div>
+        <div v-else ref="detachedVideoContainerRef" class="detached-video-window__player" />
+      </div>
+    </div>
     <div
+      v-else
       class="viewer"
       :class="{ 'viewer--drag-over': isDragOver }"
       @dragover="handleDragOver"
@@ -363,37 +513,92 @@ onUnmounted(() => {
 
         <!-- 空状态覆盖层 -->
         <div v-if="store.isEmpty" class="viewer-overlay viewer-empty">
-          <Empty description="Open a .card file to view">
-            <template #image>
+          <div class="chips-empty">
+            <div class="chips-empty__image">
               <div class="viewer-empty__icon">
-                <svg width="64" height="64" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
-                  <rect x="8" y="4" width="48" height="56" rx="6" stroke="currentColor" stroke-width="2" fill="none" opacity="0.3" />
-                  <rect x="14" y="14" width="36" height="4" rx="2" fill="currentColor" opacity="0.2" />
-                  <rect x="14" y="24" width="28" height="4" rx="2" fill="currentColor" opacity="0.15" />
-                  <rect x="14" y="34" width="32" height="4" rx="2" fill="currentColor" opacity="0.1" />
+                <svg
+                  width="64"
+                  height="64"
+                  viewBox="0 0 64 64"
+                  fill="none"
+                  xmlns="http://www.w3.org/2000/svg"
+                >
+                  <rect
+                    x="8"
+                    y="4"
+                    width="48"
+                    height="56"
+                    rx="6"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    fill="none"
+                    opacity="0.3"
+                  />
+                  <rect
+                    x="14"
+                    y="14"
+                    width="36"
+                    height="4"
+                    rx="2"
+                    fill="currentColor"
+                    opacity="0.2"
+                  />
+                  <rect
+                    x="14"
+                    y="24"
+                    width="28"
+                    height="4"
+                    rx="2"
+                    fill="currentColor"
+                    opacity="0.15"
+                  />
+                  <rect
+                    x="14"
+                    y="34"
+                    width="32"
+                    height="4"
+                    rx="2"
+                    fill="currentColor"
+                    opacity="0.1"
+                  />
                 </svg>
               </div>
-            </template>
-            <template #description>
+            </div>
+            <div class="chips-empty__description">
               <div class="viewer-empty__content">
                 <p class="viewer-empty__text">Open a .card file to view</p>
-                <p class="viewer-empty__hint">Drag &amp; drop a file here, or press Ctrl+O to open</p>
+                <p class="viewer-empty__hint">
+                  Drag &amp; drop a file here, or press Ctrl+O to open
+                </p>
               </div>
-            </template>
-            <Button type="primary" @click="handleOpenFile">Open File</Button>
-          </Empty>
+            </div>
+            <div class="chips-empty__footer">
+              <Button type="primary" @click="handleOpenFile">Open File</Button>
+            </div>
+          </div>
         </div>
 
         <!-- 加载中覆盖层 -->
         <div v-if="store.isLoading" class="viewer-overlay viewer-loading">
-          <Loading :loading="true" tip="Loading..." />
+          <div class="chips-loading">
+            <div class="chips-loading__content">
+              <span class="chips-loading__spinner" />
+              <span class="chips-loading__text">Loading...</span>
+            </div>
+          </div>
         </div>
 
         <!-- 错误覆盖层 -->
         <div v-if="store.hasError" class="viewer-overlay viewer-error">
           <div class="viewer-error__container">
             <div class="viewer-error__icon">
-              <svg width="48" height="48" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <svg
+                width="48"
+                height="48"
+                viewBox="0 0 48 48"
+                fill="none"
+                xmlns="http://www.w3.org/2000/svg"
+              >
                 <circle cx="24" cy="24" r="20" stroke="#e53e3e" stroke-width="2" fill="none" />
                 <path d="M24 14v14" stroke="#e53e3e" stroke-width="2" stroke-linecap="round" />
                 <circle cx="24" cy="34" r="1.5" fill="#e53e3e" />
@@ -409,41 +614,72 @@ onUnmounted(() => {
 
         <!-- 卡片展示区域 -->
         <div class="viewer-card-wrapper">
-          <div
-            ref="contentRef"
-            class="viewer-card-container"
-            :style="cardContainerStyle"
-          />
+          <div ref="contentRef" class="viewer-card-container" :style="cardContainerStyle" />
         </div>
       </main>
 
       <!-- 拖拽悬停提示 -->
       <div v-if="isDragOver" class="viewer-drop-hint">
         <div class="viewer-drop-hint__content">
-          <svg width="40" height="40" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <rect x="4" y="4" width="32" height="32" rx="4" stroke="currentColor" stroke-width="2" stroke-dasharray="4 3" fill="none" />
-            <path d="M20 12v16M12 20h16" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+          <svg
+            width="40"
+            height="40"
+            viewBox="0 0 40 40"
+            fill="none"
+            xmlns="http://www.w3.org/2000/svg"
+          >
+            <rect
+              x="4"
+              y="4"
+              width="32"
+              height="32"
+              rx="4"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-dasharray="4 3"
+              fill="none"
+            />
+            <path
+              d="M20 12v16M12 20h16"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+            />
           </svg>
           <p>Drop .card file here</p>
         </div>
       </div>
     </div>
-  </ChipsProvider>
+  </div>
 </template>
 
 <style>
 /* ========== 全局重置 ========== */
-*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-html, body { height: 100%; overflow: hidden; }
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+html,
 body {
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  height: 100%;
+  overflow: hidden;
+}
+body {
+  font-family:
+    -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', 'Microsoft YaHei',
+    sans-serif;
   font-size: 14px;
   line-height: 1.5;
   color: var(--viewer-text-color);
   background-color: var(--viewer-desktop-bg);
   -webkit-font-smoothing: antialiased;
 }
-#app { height: 100%; }
+#app {
+  height: 100%;
+}
 
 /* ========== CSS 变量 - 亮色主题 ========== */
 :root {
@@ -484,19 +720,32 @@ body {
 }
 
 /* ========== 滚动条 ========== */
-::-webkit-scrollbar { width: 6px; height: 6px; }
-::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { background: rgba(0, 0, 0, 0.15); border-radius: 3px; }
-::-webkit-scrollbar-thumb:hover { background: rgba(0, 0, 0, 0.25); }
-[data-theme='dark'] ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.15); }
-[data-theme='dark'] ::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.25); }
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.15);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 0, 0, 0.25);
+}
+[data-theme='dark'] ::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.15);
+}
+[data-theme='dark'] ::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.25);
+}
 
 /* ========== 薯片组件库样式补充（无样式组件需要宿主提供基础样式） ========== */
 
-/* ChipsProvider 容器 */
-.chips-provider {
+/* 根容器 */
+.viewer-root {
   height: 100%;
-  display: contents;
 }
 
 /* Empty 组件样式 */
@@ -607,7 +856,11 @@ body {
   animation: viewer-spin 0.8s linear infinite;
 }
 
-@keyframes viewer-spin { to { transform: rotate(360deg); } }
+@keyframes viewer-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
 
 .chips-loading__text {
   color: var(--viewer-text-color-secondary);
@@ -616,6 +869,61 @@ body {
 </style>
 
 <style scoped>
+/* ========== 独立视频窗口 ========== */
+.detached-video-window {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: #101216;
+  color: #e5e7eb;
+}
+
+.detached-video-window__header {
+  height: 48px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px 0 16px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  -webkit-app-region: drag;
+}
+
+.detached-video-window__title {
+  font-size: 14px;
+  font-weight: 600;
+  max-width: calc(100% - 90px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.detached-video-window__header :deep(.chips-button) {
+  -webkit-app-region: no-drag;
+  min-width: 72px;
+}
+
+.detached-video-window__content {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  padding: 12px;
+}
+
+.detached-video-window__player {
+  width: 100%;
+  height: 100%;
+  min-height: 240px;
+}
+
+.detached-video-window__error {
+  margin: auto;
+  max-width: 520px;
+  text-align: center;
+  color: #fca5a5;
+}
+
 /* ========== 根布局 ========== */
 .viewer {
   height: 100%;
