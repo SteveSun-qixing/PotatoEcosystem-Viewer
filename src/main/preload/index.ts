@@ -9,7 +9,7 @@ import { contextBridge, ipcRenderer } from 'electron';
 // webUtils is available in Electron 28+
 let webUtils: { getPathForFile: (file: File) => string } | undefined;
 try {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  // eslint-disable-next-line @typescript-eslint/no-var-requires, @typescript-eslint/no-require-imports
   webUtils = require('electron').webUtils;
 } catch {
   // Older Electron version without webUtils
@@ -27,10 +27,8 @@ const electronAPI = {
 
   /** 文件操作 */
   file: {
-    openDialog: (): Promise<string | null> =>
-      ipcRenderer.invoke('file:open-dialog'),
-    read: (filePath: string): Promise<ArrayBuffer> =>
-      ipcRenderer.invoke('file:read', filePath),
+    openDialog: (): Promise<string | null> => ipcRenderer.invoke('file:open-dialog'),
+    read: (filePath: string): Promise<ArrayBuffer> => ipcRenderer.invoke('file:read', filePath),
     getPathForFile: (file: File): string => {
       try {
         return webUtils?.getPathForFile(file) ?? '';
@@ -38,6 +36,15 @@ const electronAPI = {
         return '';
       }
     },
+  },
+
+  /** 视频播放器 */
+  videoPlayer: {
+    open: (payload: {
+      src: string;
+      poster?: string;
+      title?: string;
+    }): Promise<{ windowId: number }> => ipcRenderer.invoke('video-player:open', payload),
   },
 
   /** 平台信息 */
